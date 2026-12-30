@@ -9,6 +9,14 @@ with axes, per-core bars and live panel titles. Inspired by [corecoding/Vitals](
 widgets (Chart with braille markers / BarChart / Gauge / LineGauge / Sparkline), pinned as a
 workspace sibling (see Run).
 
+## Screenshots
+
+![bloodvitals dashboard: braille CPU/memory/network charts, per-core bars, temperature/fan/battery gauges](docs/screenshots/bloodvitals.png)
+
+A real frame from the laptop it was built on:
+
+![bloodvitals real frame on CachyOS](docs/screenshots/bloodvitals-real.png)
+
 ## Run
 
 The dashboard depends on [orhun/batatui](https://github.com/orhun/batatui),
@@ -17,6 +25,7 @@ because batatui's own gallery `main` provides `std.sys.Host`). Clone both
 side by side and drop a workspace file next to them:
 
 ```sh
+git clone https://github.com/LinuxCTRL/bloodvitals
 git clone https://github.com/orhun/batatui
 echo 'Workspace { members: ["bloodvitals", "batatui"] }' > workspace.blood
 cd bloodvitals

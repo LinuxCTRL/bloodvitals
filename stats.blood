@@ -161,91 +161,6 @@ pub fn format_uptime(seconds: u64) -> str {
     }
 }
 
-// A gauge bar: filled blocks for the percent, light blocks for
-// the rest. Batatui's Gauge widget, drawn by hand for now.
-pub fn bar(pct: u64, width: u64) -> str {
-    let capped = pct
-    if capped > 100 {
-        capped = 100
-    }
-    let filled = capped * width / 100
-    let out = ""
-    let i: u64 = 0
-    loop {
-        if i >= width {
-            break
-        }
-        if i < filled {
-            out.push("█")
-        } else {
-            out.push("░")
-        }
-        i = i + 1
-    }
-    out
-}
-
-fn block(height: u64) -> str {
-    if height >= 8 {
-        "█"
-    } else if height == 7 {
-        "▇"
-    } else if height == 6 {
-        "▆"
-    } else if height == 5 {
-        "▅"
-    } else if height == 4 {
-        "▄"
-    } else if height == 3 {
-        "▃"
-    } else if height == 2 {
-        "▂"
-    } else {
-        "▁"
-    }
-}
-
-// Sparkline of the last `width` samples, scaled to their peak
-// (or to `floor` when the peak is smaller, so a quiet machine
-// reads quiet instead of pegging the chart).
-pub fn sparkline(values: Vec<u64>, width: u64, floor: u64) -> str {
-    let peak = floor
-    for v in values {
-        if v > peak {
-            peak = v
-        }
-    }
-    let shown = values.len()
-    if shown > width {
-        shown = width
-    }
-    let out = ""
-    let pad: u64 = 0
-    loop {
-        if pad + shown >= width {
-            break
-        }
-        out.push("▁")
-        pad = pad + 1
-    }
-    let i = values.len() - shown
-    loop {
-        if i >= values.len() {
-            break
-        }
-        let height: u64 = 1
-        if peak > 0 {
-            height = 1 + values[i] * 7 / peak
-            if height > 8 {
-                height = 8
-            }
-        }
-        out.push(block(height))
-        i = i + 1
-    }
-    out
-}
-
 test "numbers and cpu percent" {
     let nums = numbers_in("cpu  100 0 50 800 10 0 5 0 0 0")
     assert nums.len() == 10
@@ -274,12 +189,4 @@ test "rates and formatting" {
     assert format_rate(1048576) == "1.0 MB/s"
     assert format_uptime(90061) == "1d 1h 1m"
     assert format_uptime(3660) == "1h 1m"
-}
-
-test "bar and sparkline" {
-    assert bar(50, 10) == "█████░░░░░"
-    assert bar(0, 4) == "░░░░"
-    assert bar(250, 4) == "████"
-    let spark = sparkline([0, 50, 100], 3, 100)
-    assert spark == "▁▄█"
 }

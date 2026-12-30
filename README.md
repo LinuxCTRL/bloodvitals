@@ -5,10 +5,22 @@ CPU, memory, temperature, fan, battery and network, read straight from
 `/proc` and `/sys` once a second and drawn as terminal panels with gauges
 and sparklines. Inspired by [corecoding/Vitals](https://github.com/corecoding/Vitals)
 (the GNOME extension) and [orhun/batatui](https://github.com/orhun/batatui)
-(the Ratatui port for Blood) — panels follow batatui's Block / Gauge /
-Sparkline shapes, drawn by hand for now so the build stays dependency-free.
+(the Ratatui port for Blood) — the dashboard is drawn with real batatui
+widgets (Block / Gauge / LineGauge / Sparkline / Paragraph), pinned as a
+workspace sibling (see Run).
 
 ## Run
+
+The dashboard depends on [orhun/batatui](https://github.com/orhun/batatui),
+which Blood resolves as a workspace sibling (a fetched copy is refused
+because batatui's own gallery `main` provides `std.sys.Host`). Clone both
+side by side and drop a workspace file next to them:
+
+```sh
+git clone https://github.com/orhun/batatui
+echo 'Workspace { members: ["bloodvitals", "batatui"] }' > workspace.blood
+cd bloodvitals
+```
 
 ```sh
 blood run                     # live dashboard, Ctrl-C quits

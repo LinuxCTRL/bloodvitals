@@ -3,7 +3,7 @@ namespace bloodvitals
 // bloodvitals: a Vitals-style resource monitor in Blood.
 // CPU, memory, temperature, fan, battery and network, read
 // straight from /proc and /sys once a second and drawn as
-// batatui-style panels with gauges and sparklines.
+// batatui panels with gauges and sparklines.
 // Swap Sensors.Live for Sensors.Fake and the whole dashboard
 // runs on deterministic numbers (--fake).
 

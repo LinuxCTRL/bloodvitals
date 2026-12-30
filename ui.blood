@@ -73,12 +73,19 @@ pub fn reading(prev: Snapshot, now: Snapshot, elapsed_ms: u64) -> Reading {
 fn display_len(text: str) -> u64 {
     let count: u64 = 0
     let i: u64 = 0
+    let in_escape = false
     loop {
         if i >= text.len() {
             break
         }
         let b = text.byte(i)
-        if b < 128 || b >= 192 {
+        if in_escape {
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                in_escape = false
+            }
+        } else if b == 27 {
+            in_escape = true
+        } else if b < 128 || b >= 192 {
             count = count + 1
         }
         i = i + 1
@@ -151,7 +158,7 @@ fn reset(color: bool) -> str {
 }
 
 pub fn render(r: Reading, cpu_hist: Vec<u64>, net_hist: Vec<u64>, color: bool) -> str {
-    let width: u64 = 64
+    let width: u64 = 66
     let red = ""
     let dim = ""
     if color {
@@ -169,7 +176,7 @@ pub fn render(r: Reading, cpu_hist: Vec<u64>, net_hist: Vec<u64>, color: bool) -
     let cpu_bar = bar(r.cpu_pct, 40)
     let cpu_heat = heat(r.cpu_pct, color)
     out.push(panel_row("$cpu_heat$cpu_bar$off ${r.cpu_pct}%  ${r.freq_mhz} MHz", width))
-    let cpu_spark = sparkline(cpu_hist, 56, 100)
+    let cpu_spark = sparkline(cpu_hist, 64, 100)
     out.push(panel_row("$red$cpu_spark$off", width))
     let core_line = ""
     let i: u64 = 0
@@ -196,7 +203,7 @@ pub fn render(r: Reading, cpu_hist: Vec<u64>, net_hist: Vec<u64>, color: bool) -
     let mem_heat = heat(r.mem_pct, color)
     out.push(panel_row("$mem_heat$mem_bar$off ${r.mem_pct}%  $mem_used / $mem_total", width))
     if r.swap_total_kb > 0 {
-        let swap_bar = bar(r.swap_pct, 40)
+        let swap_bar = bar(r.swap_pct, 36)
         let swap_used = format_kb(r.swap_used_kb)
         let swap_total = format_kb(r.swap_total_kb)
         out.push(panel_row("$swap_bar ${r.swap_pct}%  swap $swap_used / $swap_total", width))
@@ -229,7 +236,7 @@ pub fn render(r: Reading, cpu_hist: Vec<u64>, net_hist: Vec<u64>, color: bool) -
     let rx = format_rate(r.rx_bps)
     let tx = format_rate(r.tx_bps)
     out.push(panel_row("↓ $rx   ↑ $tx", width))
-    let net_spark = sparkline(net_hist, 56, 1048576)
+    let net_spark = sparkline(net_hist, 64, 1048576)
     out.push(panel_row("$red$net_spark$off", width))
     out.push(panel_bottom(width))
     out

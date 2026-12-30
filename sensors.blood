@@ -174,8 +174,27 @@ pub layer Sensors.Live: Sensors needs { std.sys.Fs } {
     }
 }
 
-// Deterministic machine: counters advance with the tick so CPU%
-// and network rates animate exactly the same way every run.
+// Deterministic machine: counters are cumulative sums over the
+// tick, so CPU% between two reads is a real delta that animates
+// exactly the same way every run.
+fn fake_busy_ticks(tick: u64, offset: u64) -> u64 {
+    let wave: Vec<u64> = [20, 35, 55, 80, 65, 45, 30, 50]
+    let sum: u64 = 0
+    let k: u64 = 1
+    loop {
+        if k > tick {
+            break
+        }
+        let busy = wave[k % 8] + offset
+        if busy > 95 {
+            busy = 95
+        }
+        sum = sum + busy
+        k = k + 1
+    }
+    sum
+}
+
 pub layer Sensors.Fake: Sensors {
     fn snapshot(tick: u64) -> Snapshot {
         let wave: Vec<u64> = [20, 35, 55, 80, 65, 45, 30, 50]
@@ -186,17 +205,16 @@ pub layer Sensors.Fake: Sensors {
             if i >= 4 {
                 break
             }
-            let core_busy = busy + i * 5
             cores.push(CpuTimes {
                 total: 100000 + tick * 100,
-                idle: 100000 + tick * (100 - core_busy),
+                idle: 100000 + tick * 100 - fake_busy_ticks(tick, i * 5),
             })
             i = i + 1
         }
         Snapshot {
             cpu: CpuTimes {
                 total: 400000 + tick * 400,
-                idle: 400000 + tick * (400 - busy * 4),
+                idle: 400000 + tick * 400 - fake_busy_ticks(tick, 0) * 4,
             },
             cores: cores,
             freq_mhz: 2400,

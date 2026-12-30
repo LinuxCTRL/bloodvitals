@@ -1,6 +1,6 @@
 Package {
     name: "bloodvitals"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bloodvitals.main"
     deps: [Dep { name: "batatui", allow_ffi: true }]
 }

@@ -2,8 +2,8 @@ namespace bloodvitals
 
 // bloodvitals: a Vitals-style resource monitor in Blood.
 // CPU, memory, temperature, fan, battery and network, read
-// straight from /proc and /sys once a second and drawn as
-// batatui panels with gauges and sparklines.
+// straight from /proc and /sys once a second and drawn
+// btop-style: braille area charts, core bars, live panels.
 // Swap Sensors.Live for Sensors.Fake and the whole dashboard
 // runs on deterministic numbers (--fake).
 
@@ -29,7 +29,20 @@ fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
     }
 }
 
-priv fn run(once: bool, ui: bool, color: bool, interval_s: u64, ticks: u64) -> u8 needs { Sensors, std.sys.Stdio, std.tasks.Tasks } {
+// Terminal size for the btop layout; 96x30 when stdout is not
+// a tty (pipe, capture) so the frame still has a sane shape.
+fn term_size() -> (u64, u64) needs { std.sys.Tty } {
+    try {
+        let fd = std.os.from_raw(0)
+        defer { let _ = std.os.into_raw(move fd) }
+        let size = std.sys.Tty.winsize(fd)?
+        (size.cols.to_u64(), size.rows.to_u64())
+    } catch {
+        std.sys.IoError { .. } => (96, 30),
+    }
+}
+
+priv fn run(once: bool, ui: bool, color: bool, interval_s: u64, ticks: u64) -> u8 needs { Sensors, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } {
     let prev = Sensors.snapshot(0)
     if once {
         // Two reads half a second apart so CPU% and network
@@ -43,8 +56,9 @@ priv fn run(once: bool, ui: bool, color: bool, interval_s: u64, ticks: u64) -> u
     if ui {
         let _ = emit("\x1b[?25l\x1b[2J")
     }
-    let cpu_hist: Vec<u64> = []
-    let net_hist: Vec<u64> = []
+    let hist = empty_history()
+    let last_w: u64 = 0
+    let last_h: u64 = 0
     let tick: u64 = 0
     loop {
         let _ = nap((interval_s * 1000).to_i64())
@@ -52,10 +66,28 @@ priv fn run(once: bool, ui: bool, color: bool, interval_s: u64, ticks: u64) -> u
         let now = Sensors.snapshot(tick)
         let r = reading(prev, now, interval_s * 1000)
         prev = now
-        cpu_hist.push(r.cpu_pct)
-        net_hist.push(r.rx_bps + r.tx_bps)
+        hist.cpu.push(r.cpu_pct)
+        hist.mem.push(r.mem_pct)
+        hist.swap.push(r.swap_pct)
+        hist.rx.push(r.rx_bps)
+        hist.tx.push(r.tx_bps)
+        hist.temp.push(r.temp_c)
+        if hist.cpu.len() > WINDOW + 60 {
+            hist = trimmed(hist)
+        }
         if ui {
-            let _ = emit(render(r, cpu_hist, net_hist, color))
+            let (cols, rows) = term_size()
+            if cols != last_w || rows != last_h {
+                // Resized: wipe so no stale panels survive.
+                let _ = emit("\x1b[2J")
+                last_w = cols
+                last_h = rows
+            }
+            let frame_h = rows
+            if frame_h > 1 {
+                frame_h = rows - 1
+            }
+            let _ = emit(render(r, hist, color, cols, frame_h, interval_s))
         } else {
             let _ = emit(render_plain(r))
             let _ = emit("---\n")

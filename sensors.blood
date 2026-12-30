@@ -195,6 +195,22 @@ fn fake_busy_ticks(tick: u64, offset: u64) -> u64 {
     sum
 }
 
+// Cumulative bytes for a per-tick increment wave, so fake
+// network rates rise and fall instead of a flat line. The
+// first increment is the one the tests pin down.
+fn fake_cumulative(tick: u64, wave: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    let k: u64 = 1
+    loop {
+        if k > tick {
+            break
+        }
+        sum = sum + wave[k % wave.len()]
+        k = k + 1
+    }
+    sum
+}
+
 pub layer Sensors.Fake: Sensors {
     fn snapshot(tick: u64) -> Snapshot {
         let wave: Vec<u64> = [20, 35, 55, 80, 65, 45, 30, 50]
@@ -221,7 +237,7 @@ pub layer Sensors.Fake: Sensors {
             load_tenths: 18,
             uptime_s: 90061 + tick,
             mem_total_kb: 16172388,
-            mem_avail_kb: 8945672 - tick * 1024,
+            mem_avail_kb: 8945672 - busy * 30000 - (tick % 600) * 1024,
             swap_total_kb: 16172028,
             swap_free_kb: 14835248,
             temp_c: 46 + busy / 10,
@@ -230,8 +246,8 @@ pub layer Sensors.Fake: Sensors {
             batt_status: "Not charging",
             ac_online: true,
             iface: "wlan0",
-            rx_bytes: 4000000000 + tick * 12500000,
-            tx_bytes: 900000000 + tick * 2500000,
+            rx_bytes: 4000000000 + fake_cumulative(tick, [0, 12500000, 22000000, 6000000, 31000000, 18000000, 9000000, 26000000, 14000000]),
+            tx_bytes: 900000000 + fake_cumulative(tick, [0, 2500000, 4200000, 1200000, 6800000, 3100000, 1900000, 5400000, 2800000]),
         }
     }
 }

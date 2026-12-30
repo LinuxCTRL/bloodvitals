@@ -2,11 +2,11 @@
 
 A Vitals-style resource monitor written in [Blood](https://github.com/anomalyco/blood):
 CPU, memory, temperature, fan, battery and network, read straight from
-`/proc` and `/sys` once a second and drawn as terminal panels with gauges
-and sparklines. Inspired by [corecoding/Vitals](https://github.com/corecoding/Vitals)
+`/proc` and `/sys` once a second and drawn btop-style: braille area charts
+with axes, per-core bars and live panel titles. Inspired by [corecoding/Vitals](https://github.com/corecoding/Vitals)
 (the GNOME extension) and [orhun/batatui](https://github.com/orhun/batatui)
 (the Ratatui port for Blood) — the dashboard is drawn with real batatui
-widgets (Block / Gauge / LineGauge / Sparkline / Paragraph), pinned as a
+widgets (Chart with braille markers / BarChart / Gauge / LineGauge / Sparkline), pinned as a
 workspace sibling (see Run).
 
 ## Run
@@ -21,6 +21,13 @@ git clone https://github.com/orhun/batatui
 echo 'Workspace { members: ["bloodvitals", "batatui"] }' > workspace.blood
 cd bloodvitals
 ```
+
+The dashboard fills the terminal (it reads the window size every
+tick and redraws on resize): a braille CPU area graph with per-core
+meters beside it, memory and mirrored download/upload network
+charts, a per-core bar chart, and temperature/fan/battery/swap
+gauges with a temperature history sparkline. History covers the
+last 120 samples; axis labels show the span at your interval.
 
 ```sh
 blood run                     # live dashboard, Ctrl-C quits

@@ -1,11 +1,12 @@
 namespace bloodvitals
 
-// The dashboard, drawn with real batatui widgets (orhun/batatui,
-// pinned in package.blood): Block panels, Gauge and LineGauge
-// bars, Sparkline history, Paragraph text, composed into a
-// batatui Frame and flushed as an ANSI diff. Rendering stays
-// pure: a Reading goes in, a frame string comes out, so the
-// whole screen is testable with plain numbers.
+// The dashboard, btop-style, drawn with real batatui widgets
+// (orhun/batatui, workspace sibling): braille Chart area graphs
+// for CPU / memory / network history, a BarChart of per-core
+// load, Gauge and LineGauge meters, rounded Block panels with
+// the live value riding in the title. Rendering stays pure:
+// a Reading plus its History goes in, a frame string comes
+// out, so the whole screen is testable with plain numbers.
 
 pub struct Reading {
     pub cpu_pct: u64,
@@ -27,6 +28,52 @@ pub struct Reading {
     pub iface: str,
     pub rx_bps: u64,
     pub tx_bps: u64,
+}
+
+// One sample per tick, oldest first. The charts draw the last
+// WINDOW samples; main trims back to WINDOW when it overflows
+// so a dashboard left running all day stays light.
+pub const WINDOW: u64 = 120
+
+pub struct History {
+    pub cpu: Vec<u64>,
+    pub mem: Vec<u64>,
+    pub swap: Vec<u64>,
+    pub rx: Vec<u64>,
+    pub tx: Vec<u64>,
+    pub temp: Vec<u64>,
+}
+
+pub fn empty_history() -> History {
+    History { cpu: [], mem: [], swap: [], rx: [], tx: [], temp: [] }
+}
+
+fn last(values: Vec<u64>, keep: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    if values.len() > keep {
+        start = values.len() - keep
+    }
+    let i = start
+    loop {
+        if i >= values.len() {
+            break
+        }
+        out.push(values[i])
+        i = i + 1
+    }
+    out
+}
+
+pub fn trimmed(h: History) -> History {
+    History {
+        cpu: last(h.cpu, WINDOW),
+        mem: last(h.mem, WINDOW),
+        swap: last(h.swap, WINDOW),
+        rx: last(h.rx, WINDOW),
+        tx: last(h.tx, WINDOW),
+        temp: last(h.temp, WINDOW),
+    }
 }
 
 pub fn reading(prev: Snapshot, now: Snapshot, elapsed_ms: u64) -> Reading {
@@ -68,24 +115,44 @@ pub fn reading(prev: Snapshot, now: Snapshot, elapsed_ms: u64) -> Reading {
     }
 }
 
-// Colour by heat: green calm, yellow busy, red hot. The percent
-// picks, the caller decides whether colour is on at all
-// (NO_COLOR -> every style is the terminal default).
-fn heat(pct: u64) -> batatui.Color {
-    if pct >= 85 {
-        .LightRed
-    } else if pct >= 60 {
-        .Yellow
-    } else {
-        .Green
-    }
-}
+// ---- palette -------------------------------------------------
+// Blood reds for CPU, teal memory, green/magenta network, and a
+// green -> yellow -> red heat ramp for meters, btop-style.
+// NO_COLOR turns every style back into the terminal default.
 
 fn styled(color: bool, fg: batatui.Color) -> batatui.Style {
     if color {
         batatui.Style { fg: fg }
     } else {
         batatui.Style {}
+    }
+}
+
+fn dim(color: bool) -> batatui.Style {
+    batatui.Style {
+        fg: if color { .DarkGray } else { .Inherit },
+        add: batatui.DIM,
+    }
+}
+
+fn mix(a: u64, b: u64, num: u64, den: u64) -> u8 {
+    if den == 0 {
+        a.to_u8()
+    } else if b >= a {
+        (a + (b - a) * num / den).to_u8()
+    } else {
+        (a - (a - b) * num / den).to_u8()
+    }
+}
+
+// Heat ramp: calm green, busy yellow, hot blood red.
+fn heat_rgb(pct: u64) -> batatui.Color {
+    if pct < 50 {
+        .Rgb(mix(80, 255, pct, 50), mix(220, 210, pct, 50), mix(120, 60, pct, 50))
+    } else if pct < 90 {
+        .Rgb(255, mix(210, 70, pct - 50, 40), 60)
+    } else {
+        .Rgb(255, 60, 50)
     }
 }
 
@@ -97,182 +164,376 @@ fn ratio(pct: u64) -> f64 {
     capped.to_f64() / 100.0
 }
 
-// A full-width batatui Gauge with its label riding in the middle.
 fn gauge(pct: u64, label: str, color: bool) -> batatui.Gauge {
     batatui.Gauge {
         ratio: ratio(pct),
         gauge_style: batatui.Style {
-            fg: if color { heat(pct) } else { .Inherit },
-            bg: if color { .DarkGray } else { .Inherit },
+            fg: if color { heat_rgb(pct) } else { .Inherit },
+            bg: if color { .Rgb(40, 16, 22) } else { .Inherit },
         },
-        label: .Some(batatui.plain(label)),
+        label: .Some(batatui.span(label, batatui.Style { fg: if color { .White } else { .Inherit }, add: batatui.BOLD })),
         unicode: true,
     }
 }
 
-// Sparkline data for the last `width` samples, left-padded with
-// absent bars so the wave grows in from the right.
-fn spark_data(values: Vec<u64>, width: u64) -> Vec<batatui.SparklineBar> {
-    let data: Vec<batatui.SparklineBar> = []
-    let shown = values.len()
-    if shown > width {
-        shown = width
-    }
-    let pad: u64 = 0
-    loop {
-        if pad + shown >= width {
-            break
-        }
-        data.push(batatui.SparklineBar { value: .None })
-        pad = pad + 1
-    }
-    let i = values.len() - shown
-    loop {
-        if i >= values.len() {
-            break
-        }
-        data.push(batatui.SparklineBar { value: .Some(values[i]) })
-        i = i + 1
-    }
-    data
-}
-
+// Rounded panel, dim blood border, live value in the title
+// like btop's box headers.
 fn panel(title: str, color: bool) -> batatui.Block {
     batatui.Block {
         title: " $title ",
         kind: .Rounded,
-        border_style: styled(color, .Red),
+        border_style: styled(color, .Rgb(130, 30, 40)),
         title_style: batatui.Style {
-            fg: if color { .LightRed } else { .Inherit },
+            fg: if color { .Rgb(255, 110, 100) } else { .Inherit },
             add: batatui.BOLD,
         },
     }
 }
 
-pub fn render(r: Reading, cpu_hist: Vec<u64>, net_hist: Vec<u64>, color: bool) -> str {
-    let width: u64 = 70
-    let core_rows = (r.cores_pct.len() + 1) / 2
-    let swap_rows: u64 = 0
-    if r.swap_total_kb > 0 {
-        swap_rows = 1
+// ---- braille charts ------------------------------------------
+
+// History as chart points, oldest at x=0. `sign` mirrors a
+// series below the axis (network upload). Only the last
+// WINDOW samples are drawn; the axis spans the full window so
+// the graph grows in from the left, then scrolls.
+fn points(values: Vec<u64>, sign: f64) -> Vec<batatui.Point> {
+    let shown = last(values, WINDOW)
+    let out: Vec<batatui.Point> = []
+    let i: u64 = 0
+    loop {
+        if i >= shown.len() {
+            break
+        }
+        out.push(batatui.point(i.to_f64(), shown[i].to_f64() * sign))
+        i = i + 1
     }
-    // header + CPU(gauge+spark+cores) + MEMORY + SENSORS + NETWORK
-    let cpu_h = 5 + core_rows
-    let mem_h = 3 + swap_rows
-    let height = 1 + cpu_h + mem_h + 4 + 5
-    let area = batatui.rect(0, 0, width, height)
+    out
+}
+
+// One braille area series: dark fill under a bright line is
+// two datasets, so the caller passes both colours.
+fn area_sets(values: Vec<u64>, sign: f64, line: batatui.Color, fill: batatui.Color, color: bool) -> Vec<batatui.Dataset> {
+    [
+        batatui.Dataset {
+            data: points(values, sign),
+            marker: .Braille,
+            graph: .Area,
+            fill_to_y: 0.0,
+            style: styled(color, fill),
+        },
+        batatui.Dataset {
+            data: points(values, sign),
+            marker: .Braille,
+            graph: .Line,
+            style: styled(color, line),
+        },
+    ]
+}
+
+fn axis_label(text: str, color: bool) -> batatui.Line {
+    batatui.rich([batatui.span(text, dim(color))])
+}
+
+// Percent chart (CPU / memory): fixed 0-100 axis, time labels
+// under it. `span_s` is how many seconds the window covers.
+fn pct_chart(move datasets: Vec<batatui.Dataset>, window_now: u64, span_s: u64, color: bool) -> batatui.Chart {
+    batatui.Chart {
+        datasets: datasets,
+        legend: .None,
+        x: batatui.Axis {
+            min: 0.0,
+            max: (window_now - 1).to_f64(),
+            style: dim(color),
+            labels: [
+                axis_label("-${span_s}s", color),
+                axis_label("-${span_s / 2}s", color),
+                axis_label("now", color),
+            ],
+        },
+        y: batatui.Axis {
+            min: 0.0,
+            max: 100.0,
+            style: dim(color),
+            labels: [
+                axis_label("0", color),
+                axis_label("50", color),
+                axis_label("100", color),
+            ],
+        },
+    }
+}
+
+fn spark_data(values: Vec<u64>, width: u64) -> Vec<batatui.SparklineBar> {
+    let shown = last(values, width)
+    let data: Vec<batatui.SparklineBar> = []
+    let i: u64 = 0
+    loop {
+        if i >= shown.len() {
+            break
+        }
+        data.push(batatui.SparklineBar { value: .Some(shown[i]) })
+        i = i + 1
+    }
+    data
+}
+
+// ---- the frame -----------------------------------------------
+
+pub fn render(r: Reading, h: History, color: bool, width: u64, height: u64, interval_s: u64) -> str {
+    let w = width
+    if w < 72 {
+        w = 72
+    }
+    if w > 140 {
+        w = 140
+    }
+    let total_h = height
+    if total_h < 22 {
+        total_h = 22
+    }
+    if total_h > 42 {
+        total_h = 42
+    }
+    // CPU box needs a row per core beside its graph; the rest
+    // of the height is shared by the chart row and bottom row.
+    let core_rows = r.cores_pct.len()
+    if core_rows < 6 {
+        core_rows = 6
+    }
+    let cpu_h = core_rows + 2
+    let rest = total_h - 1 - cpu_h
+    let mid_h = rest * 55 / 100
+    if mid_h < 7 {
+        mid_h = 7
+    }
+    if mid_h > 10 {
+        mid_h = 10
+    }
+    let bot_h = rest - mid_h
+    if bot_h < 5 {
+        bot_h = 5
+    }
+    if bot_h > 8 {
+        // Spare rows make the CPU graph taller, not empty boxes.
+        cpu_h = cpu_h + bot_h - 8
+        bot_h = 8
+    }
+
+    let area = batatui.rect(0, 0, w, 1 + cpu_h + mid_h + bot_h)
     let term = batatui.Terminal { viewport: .Fixed(area) }
     let f = term.frame(area)
     let rows = batatui.Layout {
         constraints: [
             batatui.Constraint.Length(1),
             batatui.Constraint.Length(cpu_h),
-            batatui.Constraint.Length(mem_h),
-            batatui.Constraint.Length(4),
-            batatui.Constraint.Length(5),
+            batatui.Constraint.Length(mid_h),
+            batatui.Constraint.Length(bot_h),
         ],
     }.split(area)
+    let window_now = h.cpu.len()
+    if window_now < 12 {
+        window_now = 12
+    }
+    if window_now > WINDOW {
+        window_now = WINDOW
+    }
+    let span_s = (window_now - 1) * interval_s
 
+    // Header.
     let load = format_tenths(r.load_tenths)
     let up = format_uptime(r.uptime_s)
-    let dim = batatui.Style {
-        fg: if color { .DarkGray } else { .Inherit },
-        add: batatui.DIM,
-    }
     f.render_widget(batatui.rich([
-        batatui.span("● bloodvitals", styled(color, .LightRed)),
-        batatui.span("  load $load · up $up · Ctrl-C to quit", dim),
+        batatui.span("● bloodvitals", styled(color, .Rgb(255, 90, 80))),
+        batatui.span("  load $load · up $up · every ${interval_s}s · Ctrl-C to quit", dim(color)),
     ]), rows[0])
 
-    // CPU panel: total gauge, history sparkline, per-core gauges.
-    let cpu_block = panel("CPU", color)
+    // CPU: braille area graph left, per-core meters right.
+    let cpu_block = panel("cpu ─ ${r.cpu_pct}% · ${r.freq_mhz} MHz", color)
     f.render_widget(cpu_block, rows[1])
-    let inner = cpu_block.inner(rows[1])
-    f.render_widget(gauge(r.cpu_pct, "${r.cpu_pct}%  ${r.freq_mhz} MHz", color), inner.row(0))
-    f.render_widget(batatui.Sparkline {
-        data: spark_data(cpu_hist, inner.w),
-        maximum: .Some(100),
-        style: styled(color, .LightRed),
-        absent_style: dim,
-        absent_symbol: " ",
-    }, batatui.rect(inner.x, inner.y + 1, inner.w, 2))
+    let cpu_inner = cpu_block.inner(rows[1])
+    let cores_w = cpu_inner.w * 34 / 100
+    let graph_w = cpu_inner.w - cores_w - 1
+    f.render_widget(pct_chart(move area_sets(h.cpu, 1.0, .Rgb(255, 80, 65), .Rgb(120, 22, 28), color),
+        window_now, span_s, color,
+    ), batatui.rect(cpu_inner.x, cpu_inner.y, graph_w, cpu_inner.h))
     let i: u64 = 0
     loop {
-        if i >= r.cores_pct.len() {
+        if i >= r.cores_pct.len() || i >= cpu_inner.h {
             break
         }
         let pct = r.cores_pct[i]
-        let half = inner.w / 2
-        let x = inner.x
-        if i % 2 == 1 {
-            x = inner.x + half
-        }
         f.render_widget(batatui.LineGauge {
             ratio: ratio(pct),
             label: .Some(batatui.line("c$i ${pct}%")),
-            filled: styled(color, heat(pct)),
-            unfilled: dim,
+            filled: styled(color, heat_rgb(pct)),
+            unfilled: dim(color),
             full: "━",
             empty: "─",
-        }, batatui.rect(x, inner.y + 3 + i / 2, half, 1))
+        }, batatui.rect(cpu_inner.x + graph_w + 1, cpu_inner.y + i, cores_w, 1))
         i = i + 1
     }
-
-    // Memory panel.
-    let mem_block = panel("MEMORY", color)
-    f.render_widget(mem_block, rows[2])
-    let mem_inner = mem_block.inner(rows[2])
-    let mem_used = format_kb(r.mem_used_kb)
-    let mem_total = format_kb(r.mem_total_kb)
-    f.render_widget(gauge(r.mem_pct, "${r.mem_pct}%  $mem_used / $mem_total", color), mem_inner.row(0))
-    if r.swap_total_kb > 0 {
-        let swap_used = format_kb(r.swap_used_kb)
-        let swap_total = format_kb(r.swap_total_kb)
-        f.render_widget(gauge(r.swap_pct, "swap ${r.swap_pct}%  $swap_used / $swap_total", color), mem_inner.row(1))
+    if i + 2 < cpu_inner.h {
+        let sx = cpu_inner.x + graph_w + 1
+        f.render_widget(batatui.rich([batatui.span("${r.freq_mhz} MHz · load $load · up $up", dim(color))]),
+            batatui.rect(sx, cpu_inner.y + i + 1, cores_w, 1))
     }
 
-    // Temperature + fan + battery panel.
-    let sens_block = panel("SENSORS", color)
-    f.render_widget(sens_block, rows[3])
-    let sens_inner = sens_block.inner(rows[3])
+    // Middle row: memory chart | network chart.
+    let mid = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [batatui.Constraint.Fill(1), batatui.Constraint.Fill(1)],
+    }.split(rows[2])
+
+    let mem_used = format_kb(r.mem_used_kb)
+    let mem_total = format_kb(r.mem_total_kb)
+    let mem_block = panel("mem ─ ${r.mem_pct}% · $mem_used / $mem_total", color)
+    f.render_widget(mem_block, mid[0])
+    let mem_inner = mem_block.inner(mid[0])
+    let mem_sets = area_sets(h.mem, 1.0, .Rgb(70, 230, 210), .Rgb(14, 80, 78), color)
+    if r.swap_total_kb > 0 {
+        mem_sets.push(batatui.Dataset {
+            data: points(h.swap, 1.0),
+            marker: .Braille,
+            graph: .Line,
+            style: styled(color, .Rgb(255, 200, 70)),
+        })
+    }
+    f.render_widget(pct_chart(move mem_sets, window_now, span_s, color), mem_inner)
+
+    // Network: download above the axis, upload mirrored below,
+    // one shared peak so the two sides stay comparable.
+    let rx = format_rate(r.rx_bps)
+    let tx = format_rate(r.tx_bps)
+    let net_block = panel("net ${r.iface} ─ ↓ $rx · ↑ $tx", color)
+    f.render_widget(net_block, mid[1])
+    let net_inner = net_block.inner(mid[1])
+    let peak: u64 = 1048576
+    for v in h.rx {
+        if v > peak {
+            peak = v
+        }
+    }
+    for v in h.tx {
+        if v > peak {
+            peak = v
+        }
+    }
+    let peak_label = format_bytes(peak)
+    let net_sets = area_sets(h.rx, 1.0, .Rgb(90, 255, 150), .Rgb(16, 90, 45), color)
+    let tx_sets = area_sets(h.tx, -1.0, .Rgb(255, 100, 205), .Rgb(95, 22, 70), color)
+    net_sets.push(tx_sets[0].clone())
+    net_sets.push(tx_sets[1].clone())
+    f.render_widget(batatui.Chart {
+        datasets: net_sets,
+        legend: .None,
+        x: batatui.Axis {
+            min: 0.0,
+            max: (window_now - 1).to_f64(),
+            style: dim(color),
+            labels: [
+                axis_label("-${span_s}s", color),
+                axis_label("-${span_s / 2}s", color),
+                axis_label("now", color),
+            ],
+        },
+        y: batatui.Axis {
+            min: -peak.to_f64(),
+            max: peak.to_f64(),
+            style: dim(color),
+            labels: [
+                axis_label("↑$peak_label", color),
+                axis_label("0", color),
+                axis_label("↓$peak_label", color),
+            ],
+        },
+    }, net_inner)
+
+    // Bottom row: per-core bar chart | sensors.
+    let bot = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [batatui.Constraint.Fill(1), batatui.Constraint.Fill(1)],
+    }.split(rows[3])
+
+    let cores_block = panel("cores", color)
+    f.render_widget(cores_block, bot[0])
+    let cores_inner = cores_block.inner(bot[0])
+    let bars: Vec<batatui.Bar> = []
+    let j: u64 = 0
+    loop {
+        if j >= r.cores_pct.len() {
+            break
+        }
+        let pct = r.cores_pct[j]
+        bars.push(batatui.Bar {
+            value: pct,
+            label: "c$j",
+            display: .Some(""),
+            style: styled(color, heat_rgb(pct)),
+            value_style: batatui.Style {
+                fg: if color { .Rgb(20, 8, 12) } else { .Inherit },
+                bg: if color { heat_rgb(pct) } else { .Inherit },
+            },
+        })
+        j = j + 1
+    }
+    let bar_w: u64 = 3
+    if r.cores_pct.len() > 0 {
+        bar_w = cores_inner.w / r.cores_pct.len() - 1
+        if bar_w > 10 {
+            bar_w = 10
+        }
+        if bar_w < 3 {
+            bar_w = 3
+        }
+    }
+    f.render_widget(batatui.BarChart {
+        groups: [batatui.BarGroup { bars: bars }],
+        bar_width: bar_w,
+        bar_gap: 1,
+        maximum: .Some(100),
+        label_style: dim(color),
+    }, cores_inner)
+
+    let sens_block = panel("sensors", color)
+    f.render_widget(sens_block, bot[1])
+    let sens_inner = sens_block.inner(bot[1])
     if r.temp_c > 0 {
-        f.render_widget(gauge(r.temp_c, "${r.temp_c}°C  fan ${r.fan_rpm} RPM", color), sens_inner.row(0))
+        f.render_widget(gauge(r.temp_c, "${r.temp_c}°C · fan ${r.fan_rpm} RPM", color), sens_inner.row(0))
     } else {
-        f.render_widget(batatui.line("temperature n/a  fan ${r.fan_rpm} RPM"), sens_inner.row(0))
+        f.render_widget(batatui.line("temperature n/a · fan ${r.fan_rpm} RPM"), sens_inner.row(0))
     }
     if r.batt_pct <= 100 {
         let ac = "battery"
         if r.ac_online {
             ac = "AC"
         }
-        f.render_widget(gauge(r.batt_pct, "${r.batt_pct}%  ${r.batt_status} · $ac", color), sens_inner.row(1))
+        f.render_widget(batatui.Gauge {
+            ratio: ratio(r.batt_pct),
+            gauge_style: batatui.Style {
+                fg: if color { .Rgb(90, 220, 130) } else { .Inherit },
+                bg: if color { .Rgb(40, 16, 22) } else { .Inherit },
+            },
+            label: .Some(batatui.span("${r.batt_pct}% · ${r.batt_status} · $ac", batatui.Style { fg: if color { .White } else { .Inherit }, add: batatui.BOLD })),
+            unicode: true,
+        }, sens_inner.row(1))
     } else {
         f.render_widget(batatui.line("no battery"), sens_inner.row(1))
     }
-
-    // Network panel: live rates + combined sparkline, scaled to
-    // the peak but never below 1 MiB/s so a quiet link reads quiet.
-    let net_block = panel("NETWORK ${r.iface}", color)
-    f.render_widget(net_block, rows[4])
-    let net_inner = net_block.inner(rows[4])
-    let rx = format_rate(r.rx_bps)
-    let tx = format_rate(r.tx_bps)
-    f.render_widget(batatui.Paragraph {
-        content: batatui.text("↓ $rx   ↑ $tx"),
-    }, net_inner.row(0))
-    let peak: u64 = 1048576
-    for v in net_hist {
-        if v > peak {
-            peak = v
-        }
+    if r.swap_total_kb > 0 && sens_inner.h > 2 {
+        let swap_used = format_kb(r.swap_used_kb)
+        let swap_total = format_kb(r.swap_total_kb)
+        f.render_widget(gauge(r.swap_pct, "swap ${r.swap_pct}% · $swap_used / $swap_total", color), sens_inner.row(2))
     }
-    f.render_widget(batatui.Sparkline {
-        data: spark_data(net_hist, net_inner.w),
-        maximum: .Some(peak),
-        style: styled(color, .LightRed),
-        absent_style: dim,
-        absent_symbol: " ",
-    }, batatui.rect(net_inner.x, net_inner.y + 1, net_inner.w, 2))
+    if sens_inner.h > 4 && h.temp.len() > 1 {
+        f.render_widget(batatui.rich([batatui.span("temp history", dim(color))]), sens_inner.row(3))
+        f.render_widget(batatui.Sparkline {
+            data: spark_data(h.temp, sens_inner.w),
+            maximum: .Some(100),
+            style: styled(color, .Rgb(255, 170, 60)),
+            absent_style: dim(color),
+            absent_symbol: " ",
+        }, batatui.rect(sens_inner.x, sens_inner.y + 4, sens_inner.w, sens_inner.h - 4))
+    }
 
     term.flush(move f)
 }
@@ -312,11 +573,44 @@ test "reading from fake snapshots" {
         let plain = render_plain(r)
         assert plain.contains("cpu")
         assert plain.contains("battery  77%")
-        // The batatui frame carries the panel titles and labels.
-        let frame = render(r, [10, 50, 90], [1000, 2000], false)
-        assert frame.contains("CPU")
-        assert frame.contains("NETWORK wlan0")
+        // The batatui frame carries the btop-style panels.
+        let h = History {
+            cpu: [10, 50, 90, 40],
+            mem: [40, 42, 41, 43],
+            swap: [8, 8, 9, 9],
+            rx: [1000, 5000000, 2000000, 9000000],
+            tx: [500, 1000000, 800000, 2000000],
+            temp: [46, 52, 58, 49],
+        }
+        let frame = render(r, h, false, 96, 30, 1)
+        assert frame.contains("cpu ─")
+        assert frame.contains("mem ─")
+        assert frame.contains("net wlan0")
+        assert frame.contains("cores")
+        assert frame.contains("sensors")
         assert frame.contains("°C")
         assert frame.contains("╭")
+        // Braille graph dots are on screen, not block sparklines.
+        assert frame.contains("⣀") || frame.contains("⣤") || frame.contains("⣶") || frame.contains("⣿")
     }
+}
+
+test "history points and trimming" {
+    let pts = points([10, 20, 30], 1.0)
+    assert pts.len() == 3
+    assert pts[2].y == 30.0
+    let mirrored = points([10, 20], -1.0)
+    assert mirrored[1].y == -20.0
+    let many: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        if i >= WINDOW + 50 {
+            break
+        }
+        many.push(i)
+        i = i + 1
+    }
+    let h = trimmed(History { cpu: many, mem: [], swap: [], rx: [], tx: [], temp: [] })
+    assert h.cpu.len() == WINDOW
+    assert h.cpu[0] == 50
 }

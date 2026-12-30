@@ -1,0 +1,285 @@
+namespace bloodvitals
+
+// Pure parsing + math for bloodvitals. No services, no I/O: feed it
+// the text of /proc and /sys files and it hands back numbers, so
+// every parser is testable with plain strings. The Sensors service
+// (sensors.blood) is the only part that touches the machine.
+
+@derive(Copy)
+pub struct CpuTimes {
+    pub total: u64,
+    pub idle: u64,
+}
+
+// Every unsigned number in a line, in order. /proc is full of
+// "label: 1234 kB" and "cpu 1 2 3 ..." shapes; this eats both.
+pub fn numbers_in(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let current: u64 = 0
+    let in_number = false
+    let i: u64 = 0
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            current = current * 10 + (b - 48).to_u64()
+            in_number = true
+        } else if in_number {
+            out.push(current)
+            current = 0
+            in_number = false
+        }
+        i = i + 1
+    }
+    if in_number {
+        out.push(current)
+    }
+    out
+}
+
+pub fn line_with(text: str, prefix: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with(prefix) {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+// One /proc/stat cpu line: user nice system idle iowait irq
+// softirq steal. Idle counts idle + iowait, like Vitals/GTop.
+pub fn cpu_times(line: str) -> CpuTimes {
+    let nums = numbers_in(line)
+    let total: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nums.len() || i >= 8 {
+            break
+        }
+        total = total + nums[i]
+        i = i + 1
+    }
+    let idle: u64 = 0
+    if nums.len() > 3 {
+        idle = nums[3]
+    }
+    if nums.len() > 4 {
+        idle = idle + nums[4]
+    }
+    CpuTimes { total: total, idle: idle }
+}
+
+pub fn cpu_percent(prev: CpuTimes, now: CpuTimes) -> u64 {
+    if now.total <= prev.total {
+        0
+    } else {
+        let total_delta = now.total - prev.total
+        let idle_delta = now.idle - prev.idle
+        if idle_delta >= total_delta {
+            0
+        } else {
+            (total_delta - idle_delta) * 100 / total_delta
+        }
+    }
+}
+
+// A "Key: 1234 kB" value from /proc/meminfo, 0 when absent.
+pub fn meminfo_value(text: str, key: str) -> u64 {
+    let nums = numbers_in(line_with(text, key))
+    if nums.len() == 0 {
+        0
+    } else {
+        nums[0]
+    }
+}
+
+pub fn percent_of(part: u64, whole: u64) -> u64 {
+    if whole == 0 || part >= whole {
+        if whole == 0 {
+            0
+        } else {
+            100
+        }
+    } else {
+        part * 100 / whole
+    }
+}
+
+// Bytes per second between two counter reads.
+pub fn rate_bps(prev: u64, now: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 || now <= prev {
+        0
+    } else {
+        (now - prev) * 1000 / elapsed_ms
+    }
+}
+
+pub fn format_tenths(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+// Human bytes: 512 B, 42.0 KB, 1.3 MB, 15.4 GB (binary units,
+// labelled the short way like Vitals does).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        "$bytes B"
+    } else if bytes < 1048576 {
+        let v = format_tenths(bytes * 10 / 1024)
+        "$v KB"
+    } else if bytes < 1073741824 {
+        let v = format_tenths(bytes * 10 / 1048576)
+        "$v MB"
+    } else {
+        let v = format_tenths(bytes * 10 / 1073741824)
+        "$v GB"
+    }
+}
+
+pub fn format_rate(bps: u64) -> str {
+    let v = format_bytes(bps)
+    "$v/s"
+}
+
+pub fn format_kb(kb: u64) -> str {
+    format_bytes(kb * 1024)
+}
+
+pub fn format_uptime(seconds: u64) -> str {
+    let days = seconds / 86400
+    let hours = seconds % 86400 / 3600
+    let mins = seconds % 3600 / 60
+    if days > 0 {
+        "${days}d ${hours}h ${mins}m"
+    } else if hours > 0 {
+        "${hours}h ${mins}m"
+    } else {
+        "${mins}m"
+    }
+}
+
+// A gauge bar: filled blocks for the percent, light blocks for
+// the rest. Batatui's Gauge widget, drawn by hand for now.
+pub fn bar(pct: u64, width: u64) -> str {
+    let capped = pct
+    if capped > 100 {
+        capped = 100
+    }
+    let filled = capped * width / 100
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= width {
+            break
+        }
+        if i < filled {
+            out.push("█")
+        } else {
+            out.push("░")
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn block(height: u64) -> str {
+    if height >= 8 {
+        "█"
+    } else if height == 7 {
+        "▇"
+    } else if height == 6 {
+        "▆"
+    } else if height == 5 {
+        "▅"
+    } else if height == 4 {
+        "▄"
+    } else if height == 3 {
+        "▃"
+    } else if height == 2 {
+        "▂"
+    } else {
+        "▁"
+    }
+}
+
+// Sparkline of the last `width` samples, scaled to their peak
+// (or to `floor` when the peak is smaller, so a quiet machine
+// reads quiet instead of pegging the chart).
+pub fn sparkline(values: Vec<u64>, width: u64, floor: u64) -> str {
+    let peak = floor
+    for v in values {
+        if v > peak {
+            peak = v
+        }
+    }
+    let shown = values.len()
+    if shown > width {
+        shown = width
+    }
+    let out = ""
+    let pad: u64 = 0
+    loop {
+        if pad + shown >= width {
+            break
+        }
+        out.push("▁")
+        pad = pad + 1
+    }
+    let i = values.len() - shown
+    loop {
+        if i >= values.len() {
+            break
+        }
+        let height: u64 = 1
+        if peak > 0 {
+            height = 1 + values[i] * 7 / peak
+            if height > 8 {
+                height = 8
+            }
+        }
+        out.push(block(height))
+        i = i + 1
+    }
+    out
+}
+
+test "numbers and cpu percent" {
+    let nums = numbers_in("cpu  100 0 50 800 10 0 5 0 0 0")
+    assert nums.len() == 10
+    assert nums[3] == 800
+    let a = cpu_times("cpu  0 0 0 1000 0 0 0 0")
+    let b = cpu_times("cpu  250 0 250 1500 0 0 0 0")
+    // 1000 new ticks, 500 of them idle: half busy.
+    assert cpu_percent(a, b) == 50
+    assert cpu_percent(b, b) == 0
+}
+
+test "meminfo and percents" {
+    let text = "MemTotal:       16172388 kB\nMemAvailable:    8945672 kB\n"
+    assert meminfo_value(text, "MemTotal:") == 16172388
+    assert meminfo_value(text, "SwapTotal:") == 0
+    assert percent_of(50, 200) == 25
+    assert percent_of(300, 200) == 100
+    assert percent_of(1, 0) == 0
+}
+
+test "rates and formatting" {
+    assert rate_bps(1000, 3000, 1000) == 2000
+    assert rate_bps(3000, 1000, 1000) == 0
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1048576) == "1.0 MB"
+    assert format_rate(1048576) == "1.0 MB/s"
+    assert format_uptime(90061) == "1d 1h 1m"
+    assert format_uptime(3660) == "1h 1m"
+}
+
+test "bar and sparkline" {
+    assert bar(50, 10) == "█████░░░░░"
+    assert bar(0, 4) == "░░░░"
+    assert bar(250, 4) == "████"
+    let spark = sparkline([0, 50, 100], 3, 100)
+    assert spark == "▁▄█"
+}

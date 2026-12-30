@@ -1,0 +1,145 @@
+namespace bloodvitals
+
+// bloodvitals: a Vitals-style resource monitor in Blood.
+// CPU, memory, temperature, fan, battery and network, read
+// straight from /proc and /sys once a second and drawn as
+// batatui-style panels with gauges and sparklines.
+// Swap Sensors.Live for Sensors.Fake and the whole dashboard
+// runs on deterministic numbers (--fake).
+
+pub fn usage() -> str {
+    "bloodvitals - resource monitor in Blood\n\nusage: bloodvitals [--once] [--fake] [--no-ui] [--interval N] [--ticks N] [--help]\n  (default)     live dashboard, redraws every second, Ctrl-C quits\n  --once        print one plain snapshot and exit\n  --fake        deterministic numbers, no hardware (service swap demo)\n  --no-ui       one plain line set per tick, no dashboard\n  --interval N  seconds between ticks, 1-10 (default 1)\n  --ticks N     stop after N ticks (default: run until Ctrl-C)\n"
+}
+
+fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+priv fn run(once: bool, ui: bool, color: bool, interval_s: u64, ticks: u64) -> u8 needs { Sensors, std.sys.Stdio, std.tasks.Tasks } {
+    let prev = Sensors.snapshot(0)
+    if once {
+        // Two reads half a second apart so CPU% and network
+        // rates are real deltas, not since-boot averages.
+        let _ = nap(500)
+        let now = Sensors.snapshot(1)
+        let _ = emit(render_plain(reading(prev, now, 500)))
+        return 0
+    }
+
+    if ui {
+        let _ = emit("\x1b[?25l\x1b[2J")
+    }
+    let cpu_hist: Vec<u64> = []
+    let net_hist: Vec<u64> = []
+    let tick: u64 = 0
+    loop {
+        let _ = nap((interval_s * 1000).to_i64())
+        tick = tick + 1
+        let now = Sensors.snapshot(tick)
+        let r = reading(prev, now, interval_s * 1000)
+        prev = now
+        cpu_hist.push(r.cpu_pct)
+        net_hist.push(r.rx_bps + r.tx_bps)
+        if ui {
+            let _ = emit(render(r, cpu_hist, net_hist, color))
+        } else {
+            let _ = emit(render_plain(r))
+            let _ = emit("---\n")
+        }
+        if ticks > 0 && tick >= ticks {
+            break
+        }
+    }
+    if ui {
+        let _ = emit("\n\x1b[?25h")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let once = false
+    let fake = false
+    let no_ui = false
+    let interval_s: u64 = 1
+    let ticks: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let arg = args[i]
+        if arg == "--once" {
+            once = true
+        } else if arg == "--fake" {
+            fake = true
+        } else if arg == "--no-ui" {
+            no_ui = true
+        } else if arg == "--help" {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        } else if arg == "--interval" {
+            if i + 1 < args.len() {
+                interval_s = std.num.parse_u64(args[i + 1]) ?? 1
+                i = i + 1
+            }
+        } else if arg == "--ticks" {
+            if i + 1 < args.len() {
+                ticks = std.num.parse_u64(args[i + 1]) ?? 0
+                i = i + 1
+            }
+        }
+        i = i + 1
+    }
+    if interval_s < 1 {
+        interval_s = 1
+    }
+    if interval_s > 10 {
+        interval_s = 10
+    }
+    // Fake mode is a demo: finite by default so it never traps
+    // anyone in an animated loop of invented numbers.
+    if fake && ticks == 0 && !once {
+        ticks = 12
+    }
+
+    let ui = false
+    if !no_ui && !once {
+        if std.sys.Env.var("TERM") is .Some(term) {
+            if term != "dumb" && term != "" {
+                ui = true
+            }
+        }
+    }
+    let color = std.sys.Env.var("NO_COLOR") is .None
+
+    if fake {
+        provide { std.sys.Host, std.tasks.PoolTasks, Sensors.Fake } {
+            return run(once, ui, color, interval_s, ticks)
+        }
+    } else {
+        provide { std.sys.Host, std.tasks.PoolTasks, Sensors.Live } {
+            return run(once, ui, color, interval_s, ticks)
+        }
+    }
+}
+
+test "usage mentions fake and once" {
+    assert usage().contains("--fake")
+    assert usage().contains("--once")
+    assert usage().contains("--ticks")
+}

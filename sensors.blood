@@ -1,0 +1,238 @@
+namespace bloodvitals
+
+// The Sensors service: everything that touches /proc and /sys
+// lives behind this interface, the same swap bloodtest makes
+// with Probe. `main` provides Sensors.Live (the real machine);
+// tests and `--fake` provide Sensors.Fake (deterministic numbers,
+// no hardware). The dashboard math never knows which it got.
+//
+// Sensor sources mirror corecoding/Vitals: /proc/stat for CPU,
+// /proc/meminfo for memory, hwmon for temperature + fan,
+// /sys/class/power_supply for battery, /proc/net/dev for network.
+
+pub struct Snapshot {
+    pub cpu: CpuTimes,
+    pub cores: Vec<CpuTimes>,
+    pub freq_mhz: u64,
+    pub load_tenths: u64,
+    pub uptime_s: u64,
+    pub mem_total_kb: u64,
+    pub mem_avail_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub temp_c: u64,
+    pub fan_rpm: u64,
+    pub batt_pct: u64,
+    pub batt_status: str,
+    pub ac_online: bool,
+    pub iface: str,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+pub service Sensors default Sensors.Live {
+    fn snapshot(tick: u64) -> Snapshot;
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+// Package temperature from coretemp when present, any other
+// hwmon temperature as fallback; first spinning fan wins.
+fn hwmon() -> Vec<u64> needs { std.sys.Fs } {
+    let temp_c: u64 = 0
+    let fallback_c: u64 = 0
+    let fan_rpm: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 16 {
+            break
+        }
+        let base = "/sys/class/hwmon/hwmon$i"
+        let name = read_or_empty("$base/name").trim()
+        if name != "" {
+            let temp_nums = numbers_in(read_or_empty("$base/temp1_input"))
+            if temp_nums.len() > 0 && temp_nums[0] > 0 {
+                let c = temp_nums[0] / 1000
+                if name == "coretemp" {
+                    temp_c = c
+                } else if fallback_c == 0 && name != "BAT0" {
+                    fallback_c = c
+                }
+            }
+            if fan_rpm == 0 {
+                let fan_nums = numbers_in(read_or_empty("$base/fan1_input"))
+                if fan_nums.len() > 0 {
+                    fan_rpm = fan_nums[0]
+                }
+            }
+        }
+        i = i + 1
+    }
+    if temp_c == 0 {
+        temp_c = fallback_c
+    }
+    [temp_c, fan_rpm]
+}
+
+// Busiest real interface in /proc/net/dev: loopback and virtual
+// bridges (docker, tailscale, virbr) never count as "the network".
+pub fn pick_iface(text: str) -> Vec<str> {
+    let best_name = ""
+    let best_rx: u64 = 0
+    let best_tx: u64 = 0
+    for line in text.split("\n") {
+        let parts = line.split(":")
+        if parts.len() >= 2 {
+            let name = parts[0].trim()
+            let virtual = name == "lo" || name.starts_with("docker") || name.starts_with("tailscale") || name.starts_with("virbr") || name.starts_with("veth") || name.starts_with("br-")
+            if name != "" && !virtual {
+                let nums = numbers_in(parts[1])
+                if nums.len() >= 9 {
+                    if best_name == "" || nums[0] + nums[8] > best_rx + best_tx {
+                        best_name = name
+                        best_rx = nums[0]
+                        best_tx = nums[8]
+                    }
+                }
+            }
+        }
+    }
+    [best_name, "$best_rx", "$best_tx"]
+}
+
+pub layer Sensors.Live: Sensors needs { std.sys.Fs } {
+    fn snapshot(tick: u64) -> Snapshot {
+        let stat = read_or_empty("/proc/stat")
+        let cores: Vec<CpuTimes> = []
+        let core_i: u64 = 0
+        loop {
+            if core_i >= 64 {
+                break
+            }
+            let line = line_with(stat, "cpu$core_i ")
+            if line == "" {
+                break
+            }
+            cores.push(cpu_times(line))
+            core_i = core_i + 1
+        }
+
+        let meminfo = read_or_empty("/proc/meminfo")
+        let load_parts = read_or_empty("/proc/loadavg").trim().split(" ")
+        let load_tenths: u64 = 0
+        if load_parts.len() > 0 {
+            let load = std.num.parse_f64(load_parts[0]) ?? 0.0
+            load_tenths = (load * 10.0).to_u64()
+        }
+        let up_nums = numbers_in(read_or_empty("/proc/uptime"))
+        let uptime_s: u64 = 0
+        if up_nums.len() > 0 {
+            uptime_s = up_nums[0]
+        }
+        let freq_nums = numbers_in(line_with(read_or_empty("/proc/cpuinfo"), "cpu MHz"))
+        let freq_mhz: u64 = 0
+        if freq_nums.len() > 0 {
+            freq_mhz = freq_nums[0]
+        }
+
+        let sensors = hwmon()
+
+        let batt_pct: u64 = 999
+        let batt_status = "no battery"
+        for slot in ["BAT0", "BAT1"] {
+            let cap = numbers_in(read_or_empty("/sys/class/power_supply/$slot/capacity"))
+            if cap.len() > 0 && batt_pct == 999 {
+                batt_pct = cap[0]
+                batt_status = read_or_empty("/sys/class/power_supply/$slot/status").trim()
+            }
+        }
+        let ac_online = read_or_empty("/sys/class/power_supply/AC/online").trim() == "1"
+
+        let net = pick_iface(read_or_empty("/proc/net/dev"))
+
+        Snapshot {
+            cpu: cpu_times(line_with(stat, "cpu ")),
+            cores: cores,
+            freq_mhz: freq_mhz,
+            load_tenths: load_tenths,
+            uptime_s: uptime_s,
+            mem_total_kb: meminfo_value(meminfo, "MemTotal:"),
+            mem_avail_kb: meminfo_value(meminfo, "MemAvailable:"),
+            swap_total_kb: meminfo_value(meminfo, "SwapTotal:"),
+            swap_free_kb: meminfo_value(meminfo, "SwapFree:"),
+            temp_c: sensors[0],
+            fan_rpm: sensors[1],
+            batt_pct: batt_pct,
+            batt_status: batt_status,
+            ac_online: ac_online,
+            iface: net[0].clone(),
+            rx_bytes: std.num.parse_u64(net[1]) ?? 0,
+            tx_bytes: std.num.parse_u64(net[2]) ?? 0,
+        }
+    }
+}
+
+// Deterministic machine: counters advance with the tick so CPU%
+// and network rates animate exactly the same way every run.
+pub layer Sensors.Fake: Sensors {
+    fn snapshot(tick: u64) -> Snapshot {
+        let wave: Vec<u64> = [20, 35, 55, 80, 65, 45, 30, 50]
+        let busy = wave[tick % 8]
+        let cores: Vec<CpuTimes> = []
+        let i: u64 = 0
+        loop {
+            if i >= 4 {
+                break
+            }
+            let core_busy = busy + i * 5
+            cores.push(CpuTimes {
+                total: 100000 + tick * 100,
+                idle: 100000 + tick * (100 - core_busy),
+            })
+            i = i + 1
+        }
+        Snapshot {
+            cpu: CpuTimes {
+                total: 400000 + tick * 400,
+                idle: 400000 + tick * (400 - busy * 4),
+            },
+            cores: cores,
+            freq_mhz: 2400,
+            load_tenths: 18,
+            uptime_s: 90061 + tick,
+            mem_total_kb: 16172388,
+            mem_avail_kb: 8945672 - tick * 1024,
+            swap_total_kb: 16172028,
+            swap_free_kb: 14835248,
+            temp_c: 46 + busy / 10,
+            fan_rpm: 2900 + busy * 10,
+            batt_pct: 77,
+            batt_status: "Not charging",
+            ac_online: true,
+            iface: "wlan0",
+            rx_bytes: 4000000000 + tick * 12500000,
+            tx_bytes: 900000000 + tick * 2500000,
+        }
+    }
+}
+
+test "pick busiest real interface" {
+    let text = "    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eno1: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n wlan0: 5000 10 0 0 0 0 0 0 1000 5 0 0 0 0 0 0\ntailscale0: 8888 1 0 0 0 0 0 0 8888 1 0 0 0 0 0 0\n"
+    let net = pick_iface(text)
+    assert net[0] == "wlan0"
+    assert net[1] == "5000"
+    assert net[2] == "1000"
+}
+
+test "fake snapshot is deterministic" {
+    provide { Sensors.Fake } {
+        let a = Sensors.snapshot(0)
+        let b = Sensors.snapshot(1)
+        assert a.batt_pct == 77
+        assert a.cores.len() == 4
+        assert cpu_percent(a.cpu, b.cpu) > 0
+        assert rate_bps(a.rx_bytes, b.rx_bytes, 1000) == 12500000
+    }
+}

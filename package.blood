@@ -1,0 +1,5 @@
+Package {
+    name: "bloodvitals"
+    version: "0.1.0"
+    entry: "bloodvitals.main"
+}
